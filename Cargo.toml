@@ -1,9 +1,9 @@
 [workspace]
-members = ["crates/vidlib-engine", "crates/vidlib-fileops", "src-tauri"]
+members = ["crates/vidlib-engine", "crates/vidlib-fileops", "crates/vidlib-sort", "src-tauri"]
 resolver = "2"
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 authors = ["VidLibOrganizer contributors"]

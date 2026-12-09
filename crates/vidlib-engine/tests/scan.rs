@@ -1,336 +1,246 @@
-use std::fs;
+use std::fs::{self, File, FileTimes};
 use std::path::Path;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
-use tempfile::tempdir;
-use vidlib_engine::{scan, ScanMode, ScanResult};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
+use tempfile::{tempdir, TempDir};
+use vidlib_engine::{scan, Phase, ScanMode, ScanResult};
 
-fn run(root: &Path, mode: ScanMode) -> ScanResult {
-    scan(
-        vec![root.to_string_lossy().into_owned()],
-        mode,
-        Arc::new(AtomicBool::new(false)),
-        |_| {},
-    )
-    .unwrap()
-}
-
-#[test]
-fn fast_scan_groups_exact_sizes_recursively_without_content_comparison() {
-    let root = tempdir().unwrap();
-    fs::create_dir(root.path().join("nested")).unwrap();
-    fs::write(root.path().join("first.MP4"), b"abc").unwrap();
-    fs::write(root.path().join("nested/second.mkv"), b"xyz").unwrap();
-    fs::write(root.path().join("unique.mov"), b"unique").unwrap();
-    fs::write(root.path().join("notes.txt"), b"abc").unwrap();
-    fs::write(root.path().join("empty.mp4"), b"").unwrap();
-    let result = run(root.path(), ScanMode::Size);
-    assert_eq!(result.files_scanned, 3);
-    assert_eq!(result.bytes_scanned, 12);
-    assert_eq!(result.groups.len(), 1);
-    assert_eq!(result.groups[0].files.len(), 2);
-    assert_eq!(result.groups[0].size, 3);
-    assert_eq!(result.groups[0].redundant_bytes, 3);
-    assert_eq!(result.groups[0].hash, None);
-    assert!(result.issues.is_empty());
-}
-
-#[test]
-fn md5_separates_same_size_collisions_and_hashes_complete_candidates_only() {
-    let root = tempdir().unwrap();
-    fs::write(root.path().join("a.mp4"), b"abc").unwrap();
-    fs::write(root.path().join("b.mp4"), b"abc").unwrap();
-    fs::write(root.path().join("collision.mp4"), b"xyz").unwrap();
-    fs::write(root.path().join("unique.mp4"), b"a unique length").unwrap();
-    let mut updates = Vec::new();
-    let result = scan(
-        vec![root.path().to_string_lossy().into_owned()],
-        ScanMode::Md5,
-        Arc::new(AtomicBool::new(false)),
-        |update| updates.push(update),
-    )
-    .unwrap();
-    assert_eq!(result.groups.len(), 1);
-    assert_eq!(
-        result.groups[0].hash.as_deref(),
-        Some("900150983cd24fb0d6963f7d28e17f72")
-    );
-    assert_eq!(result.groups[0].files.len(), 2);
-    let last = updates.last().unwrap();
-    assert_eq!(last.phase, "complete");
-    assert_eq!(last.files_to_hash, 3);
-    assert_eq!(last.files_hashed, 3);
-    assert_eq!(last.bytes_to_hash, 9);
-    assert_eq!(last.bytes_hashed, 9);
-}
-
-#[test]
-fn overlapping_roots_and_repeated_paths_are_counted_once() {
-    let root = tempdir().unwrap();
-    let nested = root.path().join("nested");
-    fs::create_dir(&nested).unwrap();
-    fs::write(root.path().join("a.mp4"), b"same").unwrap();
-    fs::write(nested.join("b.mp4"), b"same").unwrap();
-    let result = scan(
-        vec![
-            nested.to_string_lossy().into_owned(),
-            root.path().to_string_lossy().into_owned(),
-            root.path().join("nested/..").to_string_lossy().into_owned(),
-        ],
-        ScanMode::Size,
-        Arc::new(AtomicBool::new(false)),
-        |_| {},
-    )
-    .unwrap();
-    assert_eq!(result.files_scanned, 2);
-    assert_eq!(result.groups[0].files.len(), 2);
-}
-
-#[test]
-fn invalid_roots_produce_issues_without_discarding_valid_roots() {
-    let root = tempdir().unwrap();
-    let file = root.path().join("a.mp4");
-    fs::write(&file, b"abc").unwrap();
-    let result = scan(
-        vec![
-            root.path().join("missing").to_string_lossy().into_owned(),
-            file.to_string_lossy().into_owned(),
-            root.path().to_string_lossy().into_owned(),
-        ],
-        ScanMode::Size,
-        Arc::new(AtomicBool::new(false)),
-        |_| {},
-    )
-    .unwrap();
-    assert_eq!(result.files_scanned, 1);
-    assert_eq!(result.issues.len(), 2);
-}
-
-#[test]
-fn no_roots_is_a_validation_error() {
-    assert!(scan(
-        vec![],
-        ScanMode::Size,
-        Arc::new(AtomicBool::new(false)),
-        |_| {}
-    )
-    .is_err());
-}
-
-#[test]
-fn cancellation_before_scan_preserves_cancelled_state() {
-    let root = tempdir().unwrap();
-    fs::write(root.path().join("a.mp4"), b"abc").unwrap();
-    let mut last = None;
-    let result = scan(
-        vec![root.path().to_string_lossy().into_owned()],
-        ScanMode::Size,
-        Arc::new(AtomicBool::new(true)),
-        |progress| last = Some(progress),
-    )
-    .unwrap();
-    assert!(result.cancelled);
-    assert_eq!(result.files_scanned, 0);
-    assert_eq!(last.unwrap().phase, "cancelled");
-}
-
-#[test]
-fn cancellation_mid_hash_stops_before_finishing_current_file() {
-    let root = tempdir().unwrap();
-    let contents = vec![42; 4 * 1024 * 1024];
-    fs::write(root.path().join("a.mp4"), &contents).unwrap();
-    fs::write(root.path().join("b.mp4"), &contents).unwrap();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let mut last = None;
-    let result = scan(
-        vec![root.path().to_string_lossy().into_owned()],
-        ScanMode::Md5,
-        cancel.clone(),
-        |progress| {
-            if progress.bytes_hashed > 0 {
-                cancel.store(true, Ordering::Relaxed);
-            }
-            last = Some(progress);
-        },
-    )
-    .unwrap();
-    assert!(result.cancelled);
-    assert!(result.groups.is_empty());
-    let last = last.unwrap();
-    assert!(last.bytes_hashed > 0 && last.bytes_hashed < 4 * 1024 * 1024);
-    assert_eq!(last.files_hashed, 0);
-    assert_eq!(last.phase, "cancelled");
-}
-
-#[test]
-fn files_changed_during_hashing_are_excluded_and_reported() {
-    let root = tempdir().unwrap();
-    let contents = vec![42; 3 * 1024 * 1024];
-    fs::write(root.path().join("a.mp4"), &contents).unwrap();
-    fs::write(root.path().join("b.mp4"), &contents).unwrap();
-    let mut changed = false;
-    let result = scan(
-        vec![root.path().to_string_lossy().into_owned()],
-        ScanMode::Md5,
-        Arc::new(AtomicBool::new(false)),
-        |progress| {
-            if progress.bytes_hashed > 0 && !changed {
-                fs::OpenOptions::new()
-                    .write(true)
-                    .open(&progress.current_path)
-                    .unwrap()
-                    .set_len(7)
-                    .unwrap();
-                changed = true;
-            }
-        },
-    )
-    .unwrap();
-    assert!(changed);
-    assert!(result.groups.is_empty());
-    assert_eq!(result.issues.len(), 1);
-    assert!(result.issues[0].message.to_lowercase().contains("changed"));
-}
-
-#[test]
-fn complete_hash_detects_a_difference_beyond_the_first_buffer() {
-    let root = tempdir().unwrap();
-    let contents = vec![42; 2 * 1024 * 1024 + 1];
-    fs::write(root.path().join("a.mp4"), &contents).unwrap();
-    fs::write(root.path().join("b.mp4"), &contents).unwrap();
-    let mut different = contents;
-    *different.last_mut().unwrap() = 43;
-    fs::write(root.path().join("c.mp4"), different).unwrap();
-    let result = run(root.path(), ScanMode::Md5);
-    assert_eq!(result.groups.len(), 1);
-    assert_eq!(result.groups[0].files.len(), 2);
-    assert!(result.groups[0]
-        .files
-        .iter()
-        .all(|file| file.name != "c.mp4"));
-}
-
-#[test]
-fn modification_time_change_without_length_change_invalidates_hash() {
-    let root = tempdir().unwrap();
-    let contents = vec![42; 2 * 1024 * 1024];
-    fs::write(root.path().join("a.mp4"), &contents).unwrap();
-    fs::write(root.path().join("b.mp4"), &contents).unwrap();
-    let mut changed = false;
-    let result = scan(
-        vec![root.path().to_string_lossy().into_owned()],
-        ScanMode::Md5,
-        Arc::new(AtomicBool::new(false)),
-        |progress| {
-            if progress.bytes_hashed > 0 && !changed {
-                let file = fs::File::options()
-                    .write(true)
-                    .open(&progress.current_path)
-                    .unwrap();
-                let modified = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
-                file.set_times(fs::FileTimes::new().set_modified(modified))
-                    .unwrap();
-                changed = true;
-            }
-        },
-    )
-    .unwrap();
-    assert!(changed);
-    assert!(result.groups.is_empty());
-    assert_eq!(result.issues.len(), 1);
-    assert!(result.issues[0].message.to_lowercase().contains("changed"));
-}
-
-#[test]
-fn missing_candidate_reports_issue_and_keeps_other_duplicate_results() {
-    let root = tempdir().unwrap();
-    for name in ["a.mp4", "b.mp4", "c.mp4"] {
-        fs::write(root.path().join(name), b"abc").unwrap();
+/// A folder with these files in it.
+fn library(files: &[(&str, &[u8])]) -> TempDir {
+    let dir = tempdir().unwrap();
+    for (name, content) in files {
+        let path = dir.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
     }
-    let mut removed = false;
-    let result = scan(
-        vec![root.path().to_string_lossy().into_owned()],
-        ScanMode::Md5,
-        Arc::new(AtomicBool::new(false)),
-        |progress| {
-            if progress.phase == "hashing" && !removed {
-                fs::remove_file(root.path().join("c.mp4")).unwrap();
-                removed = true;
-            }
-        },
-    )
-    .unwrap();
-    assert_eq!(result.groups.len(), 1);
-    assert_eq!(result.groups[0].files.len(), 2);
-    assert_eq!(result.issues.len(), 1);
-    assert!(result.issues[0].path.ends_with("c.mp4"));
+    dir
+}
+
+fn run(roots: &[&Path], mode: ScanMode) -> ScanResult {
+    let roots: Vec<String> = roots
+        .iter()
+        .map(|root| root.to_str().unwrap().into())
+        .collect();
+    scan(&roots, mode, &AtomicBool::new(false), |_| {})
+}
+
+/// The names in each group.
+fn names(result: &ScanResult) -> Vec<Vec<&str>> {
+    let groups = result.groups.iter();
+    groups
+        .map(|group| group.files.iter().map(|file| file.name.as_str()).collect())
+        .collect()
 }
 
 #[test]
-fn empty_library_completes_without_issues_or_hash_work() {
-    let root = tempdir().unwrap();
-    let mut last = None;
-    let result = scan(
-        vec![root.path().to_string_lossy().into_owned()],
-        ScanMode::Md5,
-        Arc::new(AtomicBool::new(false)),
-        |progress| last = Some(progress),
-    )
-    .unwrap();
-    assert_eq!(result.files_scanned, 0);
-    assert!(result.groups.is_empty());
-    assert!(result.issues.is_empty());
-    assert!(!result.cancelled);
-    let last = last.unwrap();
-    assert_eq!(last.files_to_hash, 0);
-    assert_eq!(last.bytes_to_hash, 0);
-    assert_eq!(last.phase, "complete");
+fn finds_identical_videos_in_all_subfolders() {
+    let dir = library(&[
+        ("first.MP4", b"abc"),
+        ("nested/deeper/second.mkv", b"abc"),
+        ("nested/same size.mp4", b"xyz"),
+        ("alone.mov", b"a size of its own"),
+        ("notes.txt", b"abc"),
+        ("empty.mp4", b""),
+        ("also empty.mp4", b""),
+    ]);
+    for mode in [ScanMode::Quick, ScanMode::Full] {
+        let result = run(&[dir.path()], mode);
+        assert_eq!(names(&result), [["first.MP4", "second.mkv"]]);
+        assert_eq!((result.files_scanned, result.bytes_scanned), (4, 26));
+        assert!(result.issues.is_empty() && !result.cancelled);
+        assert!(!result.groups[0].files[0].path.starts_with(r"\\?\"));
+    }
 }
 
-#[cfg(windows)]
-fn directory_link(link: &Path, target: &Path) {
-    let output = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference = 'Stop'; New-Item -ItemType Junction -Path $env:VIDLIB_TEST_LINK -Target $env:VIDLIB_TEST_TARGET | Out-Null"])
-        .env("VIDLIB_TEST_LINK", link)
-        .env("VIDLIB_TEST_TARGET", target)
-        .output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+#[test]
+fn only_a_full_scan_sees_differences_between_the_samples() {
+    let mut other = vec![7; 3_000_000];
+    other[100_000] = 8;
+    let dir = library(&[("a.mp4", &[7; 3_000_000]), ("b.mp4", &other)]);
+    assert_eq!(run(&[dir.path()], ScanMode::Quick).groups.len(), 1);
+    assert_eq!(run(&[dir.path()], ScanMode::Full).groups.len(), 0);
+}
+
+#[test]
+fn quick_looks_at_the_very_end() {
+    let mut other = vec![7; 3_000_000];
+    other[2_999_999] = 8;
+    let dir = library(&[("a.mp4", &[7; 3_000_000]), ("b.mp4", &other)]);
+    assert_eq!(run(&[dir.path()], ScanMode::Quick).groups.len(), 0);
+}
+
+#[test]
+fn biggest_first_and_folders_in_the_order_given() {
+    let dir = library(&[
+        ("a/1.mp4", b"ab"),
+        ("b/2.mp4", b"ab"),
+        ("a/3.mp4", b"abc"),
+        ("b/4.mp4", b"abc"),
+    ]);
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    let result = run(&[&b, &a], ScanMode::Quick);
+    assert_eq!(names(&result), [["4.mp4", "3.mp4"], ["2.mp4", "1.mp4"]]);
+}
+
+#[test]
+fn overlapping_folders_are_searched_once() {
+    let dir = library(&[("a.mp4", b"same"), ("nested/b.mp4", b"same")]);
+    let nested = dir.path().join("nested");
+    let result = run(&[&nested, dir.path(), &nested.join("..")], ScanMode::Quick);
+    assert_eq!(result.files_scanned, 2);
+    assert_eq!(names(&result), [["b.mp4", "a.mp4"]]); // nested was given first
+}
+
+#[test]
+fn trash_discs_and_mac_files_are_left_out() {
+    let dir = library(&[
+        ("a/film.mkv", b"abc"),
+        ("#Recycle/film.mkv", b"abc"),
+        ("@Recycle/film.mkv", b"abc"),
+        (".Trash-1000/files/film.mkv", b"abc"),
+        ("disc/VIDEO_TS/VTS_01_1.VOB", b"abc"),
+        ("rip/video_ts.ifo", b"abc"),
+        ("rip/VTS_01_1.VOB", b"abc"),
+        ("a/._film.mkv", b"abc"),
+    ]);
+    let result = run(&[dir.path()], ScanMode::Quick);
+    assert_eq!((result.files_scanned, result.groups.len()), (1, 0));
+    // Discs are named, so that you know why their videos aren't there.
+    let mut discs = result.discs.clone();
+    discs.sort();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    assert_eq!(discs, [path(r"disc\VIDEO_TS"), path("rip")]);
+    assert!(result.issues.is_empty());
+}
+
+#[test]
+fn copies_of_a_camcorder_card_are_found() {
+    // A recording, not TypeScript: its packets of 192 bytes start with the same byte.
+    let mut clip = vec![0; 4 * 192];
+    for packet in 0..4 {
+        clip[4 + packet * 192] = 0x47;
+    }
+    let dir = library(&[
+        (r"card\PRIVATE\AVCHD\BDMV\STREAM\00001.MTS", &clip),
+        (r"card copy\PRIVATE\AVCHD\BDMV\STREAM\00001.MTS", &clip),
+    ]);
+    let result = run(&[dir.path()], ScanMode::Quick);
+    assert_eq!(names(&result), [["00001.MTS", "00001.MTS"]]);
+    assert!(result.issues.is_empty() && result.discs.is_empty());
+}
+
+#[test]
+fn a_missing_folder_is_reported_and_the_rest_still_searched() {
+    let dir = library(&[("a.mp4", b"abc"), ("b.mp4", b"abc")]);
+    let (missing, file) = (dir.path().join("missing"), dir.path().join("a.mp4"));
+    let result = run(&[&missing, &file, dir.path()], ScanMode::Quick);
+    assert_eq!(result.issues.len(), 2);
+    assert_eq!(result.groups.len(), 1);
+}
+
+#[test]
+fn the_same_file_under_two_names_is_no_duplicate() {
+    let dir = library(&[("a.mp4", b"abc")]);
+    fs::hard_link(dir.path().join("a.mp4"), dir.path().join("b.mp4")).unwrap();
+    assert!(run(&[dir.path()], ScanMode::Full).groups.is_empty());
+    fs::write(dir.path().join("c.mp4"), b"abc").unwrap();
+    assert_eq!(
+        names(&run(&[dir.path()], ScanMode::Full)),
+        [["a.mp4", "c.mp4"]]
     );
 }
 
-#[cfg(unix)]
-fn directory_link(link: &Path, target: &Path) {
-    std::os::unix::fs::symlink(target, link).unwrap();
+#[test]
+fn deleted_files_and_links_are_left_out() {
+    let dir = library(&[
+        ("lib/a.mp4", b"abc"),
+        ("lib/$RECYCLE.BIN/b.mp4", b"abc"),
+        ("c.mp4", b"abc"),
+    ]);
+    let lib = dir.path().join("lib");
+    let bin = Command::new("attrib")
+        .args(["+h", "+s"])
+        .arg(lib.join("$RECYCLE.BIN"))
+        .status();
+    assert!(bin.unwrap().success());
+    let link = Command::new("cmd")
+        .args(["/c", "mklink", "/j"])
+        .args([lib.join("link"), dir.path().to_owned()])
+        .output();
+    assert!(link.unwrap().status.success());
+    let result = run(&[&lib], ScanMode::Quick);
+    fs::remove_dir(lib.join("link")).unwrap();
+    assert_eq!((result.files_scanned, result.groups.len()), (1, 0));
 }
 
-#[cfg(any(windows, unix))]
 #[test]
-fn directory_links_are_not_followed_or_counted_as_extra_videos() {
-    let root = tempdir().unwrap();
-    let external = tempdir().unwrap();
-    fs::write(root.path().join("a.mp4"), b"abc").unwrap();
-    fs::write(external.path().join("b.mp4"), b"abc").unwrap();
-    directory_link(&root.path().join("external-link"), external.path());
-    directory_link(&root.path().join("loop-link"), root.path());
-    let result = run(root.path(), ScanMode::Size);
-    assert_eq!(result.files_scanned, 1);
-    assert!(result.groups.is_empty());
+fn typescript_is_no_recording() {
+    let packet = |fill: u8| {
+        let mut packet = [fill; 188];
+        packet[0] = 0x47;
+        packet
+    };
+    let recording = packet(1).repeat(20);
+    let dir = library(&[
+        ("a.ts", b"export const a = 1;"),
+        ("b.ts", b"export const a = 1;"),
+        ("tv.ts", &recording),
+        ("copy of tv.ts", &recording),
+    ]);
+    let result = run(&[dir.path()], ScanMode::Quick);
+    assert_eq!(names(&result), [["copy of tv.ts", "tv.ts"]]);
+    assert_eq!(result.files_scanned, 2);
 }
 
-#[cfg(any(windows, unix))]
 #[test]
-fn selected_directory_link_is_reported_instead_of_followed() {
-    let root = tempdir().unwrap();
-    let external = tempdir().unwrap();
-    fs::write(external.path().join("a.mp4"), b"abc").unwrap();
-    let link = root.path().join("library-link");
-    directory_link(&link, external.path());
-    let result = run(&link, ScanMode::Size);
-    assert_eq!(result.files_scanned, 0);
+fn can_be_cancelled_at_any_point() {
+    let big = vec![1; 5_000_000];
+    let dir = library(&[
+        ("1.mp4", &big),
+        ("2.mp4", &big),
+        ("3.mp4", b"a"),
+        ("4.mp4", b"a"),
+    ]);
+    let roots = [dir.path().to_str().unwrap().to_owned()];
+    for phase in [Phase::Looking, Phase::Sampling, Phase::Comparing] {
+        let cancel = AtomicBool::new(false);
+        let mut after = 0;
+        let result = scan(&roots, ScanMode::Full, &cancel, |progress| {
+            after += usize::from(cancel.load(Ordering::Relaxed));
+            cancel.fetch_or(progress.phase == phase, Ordering::Relaxed);
+        });
+        assert!(result.cancelled && result.groups.is_empty());
+        assert_eq!(after, 0, "went on after {phase:?}");
+    }
+    // What was compared until then is kept.
+    let cancel = AtomicBool::new(false);
+    let result = scan(&roots, ScanMode::Full, &cancel, |progress| {
+        let on_small_ones = progress.phase == Phase::Comparing && progress.files == 2;
+        cancel.fetch_or(on_small_ones, Ordering::Relaxed);
+    });
+    assert_eq!(
+        names(&result),
+        [["1.mp4", "2.mp4"], ["3.mp4", "4.mp4"]][..1]
+    );
+}
+
+#[test]
+fn files_that_change_meanwhile_are_reported() {
+    let dir = library(&[("a.mp4", b"abc"), ("b.mp4", b"abc"), ("c.mp4", b"abc")]);
+    let roots = [dir.path().to_str().unwrap().to_owned()];
+    let result = scan(
+        &roots,
+        ScanMode::Quick,
+        &AtomicBool::new(false),
+        |progress| {
+            if progress.phase == Phase::Sampling && progress.path.ends_with("b.mp4") {
+                let file = File::options().write(true).open(progress.path).unwrap();
+                let date = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+                file.set_times(FileTimes::new().set_modified(date)).unwrap();
+            }
+        },
+    );
+    assert_eq!(names(&result), [["a.mp4", "c.mp4"]]);
     assert_eq!(result.issues.len(), 1);
 }

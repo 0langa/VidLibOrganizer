@@ -4110,9 +4110,10 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vidlib-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "md5",
+ "same-file",
  "serde",
  "tempfile",
  "walkdir",
@@ -4120,17 +4121,30 @@ dependencies = [
 
 [[package]]
 name = "vidlib-fileops"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "md5",
  "serde",
  "tempfile",
  "vidlib-engine",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
+name = "vidlib-sort"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "vidlib-engine",
+ "vidlib-fileops",
 ]
 
 [[package]]
 name = "vidlib-tauri"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rfd",
  "serde",
@@ -4140,6 +4154,8 @@ dependencies = [
  "tempfile",
  "vidlib-engine",
  "vidlib-fileops",
+ "vidlib-sort",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

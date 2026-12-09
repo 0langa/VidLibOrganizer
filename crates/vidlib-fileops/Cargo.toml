@@ -8,6 +8,15 @@ license.workspace = true
 vidlib-engine = { path = "../vidlib-engine" }
 serde = { version = "1.0", features = ["derive"] }
 md5 = "0.8"
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+] }
 
 [dev-dependencies]
 tempfile = "3.23"

@@ -1,62 +1,74 @@
-const paths = {
-  folder: 'M3 7V5a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7Zm0 2h18',
+const icons = {
+  sort: 'M4 6h16M4 12h11M4 18h6',
   duplicate: 'M9 9h11v11H9zM15 9V4H4v11h5',
-  info: 'M12 11v6m0-10v.1M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0',
-  shield: 'M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6l-8-3Zm-4 9 3 3 5-6',
-  monitor: 'M3 4h18v13H3zM8 21h8m-4-4v4',
-  bolt: 'm14 2-9 12h7l-2 8 9-12h-7l2-8Z',
-  fingerprint: 'M4 10a8 8 0 0 1 16 0m-12 1a4 4 0 1 1 8 0c0 5-1 8-3 11m-1-11c0 5-1 8-3 10M4 14c0 2-1 4-2 5m18-5c0 3-1 5-2 7M8 14c0 2-1 4-2 5',
-  layers: 'm12 3-10 5 10 5 10-5-10-5Zm-10 9 10 5 10-5M2 16l10 5 10-5',
-  scan: 'M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5M7 12h10',
-  download: 'M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5',
-  film: 'M3 3h18v18H3zM7 3v18m10-18v18M3 8h4m-4 8h4m10-8h4m-4 8h4',
+  folder: 'M3 7V5a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7Z',
   search: 'm21 21-5-5M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0',
+  undo: 'M9 14 4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3',
   plus: 'M12 5v14M5 12h14',
-  drive: 'M5 3h14l3 13v5H2v-5L5 3Zm-3 13h20M17 18.5h.1',
-  chevron: 'm9 5 7 7-7 7',
-  check: 'm5 12 4 4L19 6',
   close: 'm6 6 12 12M6 18 18 6',
+  download: 'M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4',
 };
+
 export const $ = selector => document.querySelector(selector);
-export function el(tag, className, text) {
+
+/** An element. Properties starting with "on" are events, unknown ones become attributes. */
+export function el(tag, properties = {}, ...children) {
   const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
+  for (const [name, value] of Object.entries(properties)) {
+    if (name in node) node[name] = value;
+    else if (value !== undefined) node.setAttribute(name, value);
+  }
+  node.append(...children);
   return node;
 }
+
 export function icon(name) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('aria-hidden', 'true');
   svg.setAttribute('class', 'icon');
+  svg.setAttribute('aria-hidden', 'true');
   const path = document.createElementNS(svg.namespaceURI, 'path');
-  path.setAttribute('d', paths[name] || paths.film);
+  path.setAttribute('d', icons[name]);
   svg.append(path);
   return svg;
 }
-export function hydrateIcons() {
-  document.querySelectorAll('[data-icon]').forEach(node => node.replaceChildren(icon(node.dataset.icon)));
-}
+
+export const count = value => value.toLocaleString('en');
+export const plural = (value, one, many = `${one}s`) => `${count(value)} ${value === 1 ? one : many}`;
+
 export function bytes(value) {
-  if (!value) return '0 B';
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
-  const exponent = Math.min(Math.floor(Math.log(value) / Math.log(1024)), units.length - 1);
-  return `${(value / (1024 ** exponent)).toLocaleString(undefined, { maximumFractionDigits: exponent ? 2 : 0 })} ${units[exponent]}`;
+  const units = ['bytes', 'KB', 'MB', 'GB', 'TB'];
+  const unit = value ? Math.min(Math.floor(Math.log10(value) / 3), units.length - 1) : 0;
+  return `${(value / 1000 ** unit).toLocaleString('en', { maximumFractionDigits: unit > 2 ? 1 : 0 })} ${units[unit]}`;
 }
-export const count = value => Number(value || 0).toLocaleString();
-export const exactBytes = value => `${count(value)} bytes`;
-export function displayPath(path) {
-  const value = String(path ?? '');
-  if (value.slice(0, 8).toUpperCase() === '\\\\?\\UNC\\') return `\\\\${value.slice(8)}`;
-  if (value.startsWith('\\\\?\\')) return value.slice(4);
-  return value;
+
+/** 75.2 seconds -> "1:15" */
+export function duration(seconds) {
+  const all = Math.round(seconds);
+  const two = number => String(number).padStart(2, '0');
+  const hours = Math.floor(all / 3600);
+  const minutes = Math.floor(all / 60) % 60;
+  return hours ? `${hours}:${two(minutes)}:${two(all % 60)}` : `${minutes}:${two(all % 60)}`;
 }
-export const basename = path => path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path;
-export function button(text, className, action, iconName) {
-  const node = el('button', className);
-  node.type = 'button';
-  if (iconName) node.append(icon(iconName));
-  node.append(document.createTextNode(text));
-  node.addEventListener('click', action);
-  return node;
+
+/** Buttons to go through a long list. Empty if everything fits on one page. */
+export function pager(target, page, size, total, go) {
+  const pages = Math.ceil(total / size);
+  target.replaceChildren();
+  if (pages < 2) return;
+  target.append(
+    `${count(page * size + 1)} to ${count(Math.min((page + 1) * size, total))} of ${count(total)}`,
+    el('button', { className: 'button small', type: 'button', disabled: page === 0, onclick: () => go(page - 1) }, 'Previous'),
+    el('button', { className: 'button small', type: 'button', disabled: page === pages - 1, onclick: () => go(page + 1) }, 'Next'),
+  );
+}
+
+/** A list of things that didn't work, and of those left alone on purpose, folded up. */
+export function showProblems(details, problems, leftAlone = []) {
+  details.hidden = !problems.length && !leftAlone.length;
+  details.classList.toggle('only-left-alone', !problems.length);
+  const title = [problems.length && plural(problems.length, 'problem'), leftAlone.length && 'what was left alone']
+    .filter(Boolean).join(', and ');
+  details.querySelector('summary').textContent = title.charAt(0).toUpperCase() + title.slice(1);
+  details.querySelector('ul').replaceChildren(...[...problems, ...leftAlone].map(text => el('li', {}, text)));
 }

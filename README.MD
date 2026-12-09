@@ -1,48 +1,79 @@
 # VidLibOrganizer
 
-A local Windows desktop app for organizing large video libraries. Add folders from your computer or external drives, scan their subfolders, review duplicate groups, and decide which copies to keep, move or delete.
+Tidies up big video collections on Windows. Everything happens on your computer, nothing is uploaded.
 
-## Run
+- **Sort & rename** names every video after its folder, with a number, longest first. It can also move short videos aside and find copies of the same video, even if they were re-encoded.
+- **Duplicate finder** finds identical files across all your folders and drives.
+- **`sort-videos`** does the sorting in a terminal.
 
-Double-click `Launch.cmd`, or run:
+Deleted files go to the Recycle Bin, and sorting can be undone.
+
+![The Sort & rename page, with two sets of duplicates](screenshot.png)
+
+## Install
+
+1. Download the setup file from the [latest release](https://github.com/0langa/VidLibOrganizer/releases/latest) and run it. It isn't signed, so Windows may say "Windows protected your PC". Click "More info", then "Run anyway".
+2. Sort & rename needs ffmpeg. Install it with this command, then start the app again:
 
 ```powershell
-cargo run --release -p vidlib-tauri
+winget install Gyan.FFmpeg
 ```
 
-The first launch compiles the application. Rust with the MSVC toolchain, Visual Studio C++ Build Tools, and Microsoft Edge WebView2 are required. Once built, `target\release\vidlib-tauri.exe` runs directly without Cargo. No Node.js, ffmpeg, accounts or cloud service is required. The release build optimizes MD5 throughput; for development use `cargo run -p vidlib-tauri`.
+## Sort & rename
 
-## Find duplicates
+Choose a folder, click **Check folder** and look at what would change. Nothing happens before you click **Go**.
 
-1. Add one or more folders in **Library folders**, using Browse or a full path. Folders are remembered locally, including paths on disconnected drives.
-2. Open **Duplicate finder**, select folders and choose a mode.
-3. **Fast / file size** compares exact byte lengths without reading video contents. It finds candidates: different videos can have the same size.
-4. **Deep / MD5** reads the complete contents of same-sized candidates. Files with unique sizes are skipped because they cannot be exact duplicates. Memory use is bounded; files are read sequentially to suit external drives.
-5. Review groups, search by filename/path and open files in their containing folder. Reports can be exported as JSON.
-6. Select unwanted copies explicitly, then **Move selected** or **Delete selected**. The final confirmation lists the affected files and bytes. **Keep all** leaves a group untouched.
+```text
+Holiday                             Holiday
+  IMG_2041.mp4      (2:10)            Holiday1.mp4      (12:31)
+  IMG_2041 (1).mp4  (2:10)            Holiday2.mp4      (2:10)
+  beach.mp4         (12:31)    ->     short-videos-Holiday
+  clip.mp4          (0:08)              short-videos-Holiday1.mp4
+  notes.txt                         other-files
+                                      notes.txt
+```
 
-A group always retains at least one copy. The app checks that selected files and a retained copy still match the scan before changing anything. MD5 scans recheck hashes before actions. Move verifies the destination copy before removing the original; existing destination files are never overwritten. Permanent deletion bypasses the Recycle Bin.
+- Every folder is numbered on its own, and so are its subfolders.
+- You choose how many seconds count as short. With 0, nothing is moved aside.
+- Everything that isn't a video goes into one `other-files` folder in the folder you chose. Hidden files stay where they are.
+- Duplicates are videos of about the same length in the same folder that look the same. The best copy stays: the one with sound, then the highest resolution, then the biggest file. You see pictures of all copies and can change the choice.
 
-Scans show discovery counts and hashing progress and can be cancelled. Unavailable drives, unreadable files and files that change during hashing are reported. Partial results are labelled. Symbolic links, Windows reparse points/junctions and zero-byte files are skipped. Overlapping folders are scanned once. Supported video extensions are defined in `crates/vidlib-engine/src/lib.rs`.
+## Terminal
 
-## Scope and limits
+After installing, open a new terminal, go to a folder and type `sort-videos`. It shows a small menu and stays open until you type `q`. `sort-videos --help` lists options that run without asking.
 
-This release finds exact copies, not visually similar videos, alternate encodes or different resolutions. MD5 is for ordinary accidental duplicates, not authentication of adversarial files. Redundant byte totals are estimates: hard links, sparse files and filesystem compression can mean less disk space is reclaimed. Source files should remain unchanged during scans and file actions; metadata and hash checks reduce stale-result risks but are not filesystem snapshots.
+Here, duplicates can also go into a `duplicate-videos` folder, where you delete the ones you don't want. The last one of each set goes back by itself.
 
-Scan results and Keep-all decisions last for the current session. Saved folders live in the app configuration directory (`%APPDATA%\com.vidliborganizer.app\libraries.json` on Windows). Files stay on your computer. No telemetry or network requests are used by the running application.
+## Duplicate finder
 
-## Development
+Add your folders or drives and pick a way to compare:
+
+- **Quick** looks at the size and at samples from all over each file. A copy with a small damaged part can slip through.
+- **Every byte** compares the files completely. That can take hours.
+
+**Select all extra copies** keeps the copy in the folder that is highest up in your list. One copy of each always stays.
+
+## Good to know
+
+- DVD and Blu-ray folders (`VIDEO_TS`, `BDMV`) are left alone. A camcorder card (`AVCHD`) isn't sorted either, but the duplicate finder does look for copies of its clips. Videos that aren't in any folder, but directly on a drive, aren't sorted.
+- Videos that are only in the cloud, like in OneDrive, have to be downloaded before you can sort them. The app doesn't do that by itself.
+- If a video in a folder is open in another program, that folder is left as it was. Close the program and try again.
+- The app remembers what it did in a hidden file called `.sort-videos-undo.jsonl` in the folder you sorted. Without it, there is no undo.
+- The app only deletes what can go to the Recycle Bin. USB sticks and network drives have none, so nothing is deleted there, and a video that is bigger than the Recycle Bin stays, too. When the Recycle Bin is full, Windows throws out its oldest files, and those can't be brought back.
+- If the app is cut off in the middle of a folder, by a power cut for example, the next check puts that folder back the way it was.
+
+## Build it yourself
+
+You need [Rust](https://rustup.rs) with the Visual Studio C++ Build Tools. `Launch.cmd` builds and starts the app.
 
 ```powershell
 cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all -- --check
-cargo build -p vidlib-tauri
+npx @tauri-apps/cli@2 build
 ```
 
-- `crates/vidlib-engine`: traversal, size/MD5 grouping and cancellation.
-- `crates/vidlib-fileops`: validated move/delete operations.
-- `src-tauri`: background jobs, saved folders and desktop integration.
-- `ui`: accessible, dependency-free HTML/CSS/JavaScript interface.
+The second command makes the setup file in `target\release\bundle\nsis`.
 
-Open `ui/index.html` through a static HTTP server to inspect the interface; its explicit preview uses example data and cannot touch files. The desktop application is required for real library access. The old metadata/ML prototype has been retired; its history remains in Git. See `docs/spec.md` and `docs/implementation-plan.md` for the current design.
+- `crates/vidlib-sort`: reading videos, finding copies, sorting and undoing.
+- `crates/vidlib-engine`, `crates/vidlib-fileops`: the duplicate finder.
+- `src-tauri`: the app, and `sort-videos` in `src/bin`.
+- `ui`: the window, in plain HTML, CSS and JavaScript.

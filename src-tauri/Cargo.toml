@@ -3,6 +3,7 @@ name = "vidlib-tauri"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+default-run = "vidlib-tauri"
 
 [build-dependencies]
 tauri-build = { version = "2.7", features = [] }
@@ -14,6 +15,14 @@ tauri = { version = "2.12", features = [] }
 rfd = "0.16"
 vidlib-engine = { path = "../crates/vidlib-engine" }
 vidlib-fileops = { path = "../crates/vidlib-fileops" }
+vidlib-sort = { path = "../crates/vidlib-sort" }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Registry",
+    "Win32_System_Time",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -1,514 +1,213 @@
 use std::fs::{self, File, FileTimes};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
-use tempfile::TempDir;
-use vidlib_engine::{DuplicateGroup, ScanMode, ScanResult, VideoFile};
-use vidlib_fileops::{apply_actions, FileAction};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
+use tempfile::{tempdir, TempDir};
+use vidlib_engine::{scan, ScanMode, ScanResult};
+use vidlib_fileops::{apply_actions, Action, ActionReport};
 
-const CONTENT: &[u8] = b"identical video fixture";
+/// Tests shouldn't fill the Recycle Bin.
+fn delete(paths: &[PathBuf]) {
+    for path in paths {
+        let _ = fs::remove_file(path);
+    }
+}
 
-struct Fixture {
+struct Library {
     dir: TempDir,
-    paths: Vec<PathBuf>,
     result: ScanResult,
 }
 
-impl Fixture {
-    fn new(mode: ScanMode, count: usize) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let paths: Vec<_> = (0..count)
-            .map(|i| {
-                let path = dir.path().join(format!("copy-{i}.mp4"));
-                fs::write(&path, CONTENT).unwrap();
-                path
-            })
-            .collect();
-        let result = snapshot(mode, &paths);
-        Self { dir, paths, result }
+impl Library {
+    /// Each of these is a video filled with the first letter of its name.
+    fn new(names: &[&str]) -> Self {
+        let dir = tempdir().unwrap();
+        for name in names {
+            let path = dir.path().join("lib").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let letter = &name[name.rfind('/').map_or(0, |slash| slash + 1)..][..1];
+            fs::write(path, letter.repeat(10)).unwrap();
+        }
+        let roots = [dir.path().join("lib").to_str().unwrap().to_owned()];
+        let result = scan(&roots, ScanMode::Full, &AtomicBool::new(false), |_| {});
+        Self { dir, result }
     }
 
-    fn selected(&self, indices: &[usize]) -> Vec<String> {
-        indices
-            .iter()
-            .map(|i| path_string(&self.paths[*i]))
-            .collect()
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join("lib").join(name)
     }
-}
 
-fn path_string(path: &Path) -> String {
-    path.to_str().unwrap().to_owned()
-}
-
-fn snapshot(mode: ScanMode, paths: &[PathBuf]) -> ScanResult {
-    let files: Vec<_> = paths
-        .iter()
-        .map(|path| {
-            let metadata = fs::metadata(path).unwrap();
-            VideoFile {
-                path: path_string(path),
-                name: path.file_name().unwrap().to_string_lossy().into_owned(),
-                size: metadata.len(),
-                modified_ms: metadata
-                    .modified()
-                    .unwrap()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis() as u64,
-            }
-        })
-        .collect();
-    ScanResult {
-        mode,
-        groups: vec![DuplicateGroup {
-            id: "fixture".into(),
-            size: CONTENT.len() as u64,
-            hash: (mode == ScanMode::Md5).then(|| format!("{:x}", md5::compute(CONTENT))),
-            redundant_bytes: (files.len().saturating_sub(1) * CONTENT.len()) as u64,
-            files,
-        }],
-        issues: vec![],
-        files_scanned: paths.len(),
-        bytes_scanned: (paths.len() * CONTENT.len()) as u64,
-        elapsed_ms: 0,
-        cancelled: false,
+    fn exists(&self, name: &str) -> bool {
+        self.path(name).exists()
     }
-}
 
-#[test]
-fn deleting_a_selected_copy_keeps_the_original() {
-    let fixture = Fixture::new(ScanMode::Md5, 2);
-    let selected = fixture.selected(&[1]);
-    let report = apply_actions(&fixture.result, &selected, FileAction::Delete, None).unwrap();
-    assert_eq!(report.completed, selected);
-    assert!(report.issues.is_empty());
-    assert!(!fixture.paths[1].exists());
-    assert_eq!(fs::read(&fixture.paths[0]).unwrap(), CONTENT);
-}
-
-#[test]
-fn selecting_every_copy_is_rejected_before_any_deletion() {
-    let fixture = Fixture::new(ScanMode::Size, 2);
-    assert!(apply_actions(
-        &fixture.result,
-        &fixture.selected(&[0, 1]),
-        FileAction::Delete,
-        None
-    )
-    .is_err());
-    assert!(fixture.paths.iter().all(|path| path.exists()));
-}
-
-#[test]
-fn empty_selection_is_rejected() {
-    let fixture = Fixture::new(ScanMode::Size, 2);
-    assert!(apply_actions(&fixture.result, &[], FileAction::Delete, None).is_err());
-}
-
-#[test]
-fn duplicate_selection_is_rejected() {
-    let fixture = Fixture::new(ScanMode::Size, 3);
-    assert!(apply_actions(
-        &fixture.result,
-        &fixture.selected(&[1, 1]),
-        FileAction::Delete,
-        None
-    )
-    .is_err());
-    assert!(fixture.paths.iter().all(|path| path.exists()));
-}
-
-#[test]
-fn unknown_path_rejects_the_entire_request() {
-    let fixture = Fixture::new(ScanMode::Size, 3);
-    let unknown = fixture.dir.path().join("unknown.mp4");
-    fs::write(&unknown, CONTENT).unwrap();
-    let mut selected = fixture.selected(&[1]);
-    selected.push(path_string(&unknown));
-    assert!(apply_actions(&fixture.result, &selected, FileAction::Delete, None).is_err());
-    assert!(fixture.paths[1].exists());
-    assert!(unknown.exists());
-}
-
-#[test]
-fn stale_selected_file_rejects_every_action() {
-    let fixture = Fixture::new(ScanMode::Size, 3);
-    fs::write(&fixture.paths[2], b"changed").unwrap();
-    assert!(apply_actions(
-        &fixture.result,
-        &fixture.selected(&[1, 2]),
-        FileAction::Delete,
-        None
-    )
-    .is_err());
-    assert!(fixture.paths.iter().all(|path| path.exists()));
-}
-
-#[test]
-fn changed_modification_time_rejects_deletion() {
-    let fixture = Fixture::new(ScanMode::Size, 2);
-    File::options()
-        .write(true)
-        .open(&fixture.paths[1])
-        .unwrap()
-        .set_times(FileTimes::new().set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1)))
-        .unwrap();
-    assert!(apply_actions(
-        &fixture.result,
-        &fixture.selected(&[1]),
-        FileAction::Delete,
-        None
-    )
-    .is_err());
-    assert!(fixture.paths[1].exists());
-}
-
-#[test]
-fn missing_kept_copy_prevents_deletion() {
-    let fixture = Fixture::new(ScanMode::Md5, 2);
-    fs::remove_file(&fixture.paths[0]).unwrap();
-    assert!(apply_actions(
-        &fixture.result,
-        &fixture.selected(&[1]),
-        FileAction::Delete,
-        None
-    )
-    .is_err());
-    assert!(fixture.paths[1].exists());
-}
-
-#[test]
-fn changed_kept_copy_hash_prevents_deletion_even_with_restored_timestamp() {
-    let fixture = Fixture::new(ScanMode::Md5, 2);
-    let original_time = fs::metadata(&fixture.paths[0]).unwrap().modified().unwrap();
-    fs::write(&fixture.paths[0], vec![b'!'; CONTENT.len()]).unwrap();
-    File::options()
-        .write(true)
-        .open(&fixture.paths[0])
-        .unwrap()
-        .set_times(FileTimes::new().set_modified(original_time))
-        .unwrap();
-    assert!(apply_actions(
-        &fixture.result,
-        &fixture.selected(&[1]),
-        FileAction::Delete,
-        None
-    )
-    .is_err());
-    assert!(fixture.paths[1].exists());
-}
-
-#[test]
-fn missing_md5_hash_rejects_actions() {
-    let mut fixture = Fixture::new(ScanMode::Md5, 2);
-    fixture.result.groups[0].hash = None;
-    assert!(apply_actions(
-        &fixture.result,
-        &fixture.selected(&[1]),
-        FileAction::Delete,
-        None
-    )
-    .is_err());
-    assert!(fixture.paths[1].exists());
-}
-
-#[test]
-fn size_candidates_can_be_deleted_without_content_equality() {
-    let mut fixture = Fixture::new(ScanMode::Size, 2);
-    fs::write(&fixture.paths[1], vec![b'!'; CONTENT.len()]).unwrap();
-    fixture.result = snapshot(ScanMode::Size, &fixture.paths);
-    let report = apply_actions(
-        &fixture.result,
-        &fixture.selected(&[1]),
-        FileAction::Delete,
-        None,
-    )
-    .unwrap();
-    assert_eq!(report.completed.len(), 1);
-    assert_eq!(fs::read(&fixture.paths[0]).unwrap(), CONTENT);
-    assert!(!fixture.paths[1].exists());
-}
-
-#[test]
-fn move_preserves_content_and_kept_original() {
-    let fixture = Fixture::new(ScanMode::Md5, 2);
-    let destination = fixture.dir.path().join("destination");
-    fs::create_dir(&destination).unwrap();
-    let selected = fixture.selected(&[1]);
-    let report = apply_actions(
-        &fixture.result,
-        &selected,
-        FileAction::Move,
-        Some(destination.to_str().unwrap()),
-    )
-    .unwrap();
-    assert_eq!(report.completed, selected);
-    assert!(report.issues.is_empty());
-    assert!(!fixture.paths[1].exists());
-    assert_eq!(fs::read(destination.join("copy-1.mp4")).unwrap(), CONTENT);
-    assert_eq!(fs::read(&fixture.paths[0]).unwrap(), CONTENT);
-}
-
-#[test]
-fn move_preserves_original_modification_timestamp() {
-    let mut fixture = Fixture::new(ScanMode::Md5, 2);
-    let old_date = UNIX_EPOCH + std::time::Duration::from_millis(1_600_000_000_456);
-    File::options()
-        .write(true)
-        .open(&fixture.paths[1])
-        .unwrap()
-        .set_times(FileTimes::new().set_modified(old_date))
-        .unwrap();
-    let recorded_date = fs::metadata(&fixture.paths[1]).unwrap().modified().unwrap();
-    fixture.result = snapshot(ScanMode::Md5, &fixture.paths);
-    let destination = fixture.dir.path().join("destination");
-    fs::create_dir(&destination).unwrap();
-    let report = apply_actions(
-        &fixture.result,
-        &fixture.selected(&[1]),
-        FileAction::Move,
-        Some(destination.to_str().unwrap()),
-    )
-    .unwrap();
-    assert_eq!(report.completed.len(), 1);
-    assert_eq!(
-        fs::metadata(destination.join("copy-1.mp4"))
-            .unwrap()
-            .modified()
-            .unwrap(),
-        recorded_date
-    );
-}
-
-#[test]
-fn move_collision_never_overwrites_existing_file() {
-    let fixture = Fixture::new(ScanMode::Md5, 2);
-    let destination = fixture.dir.path().join("destination");
-    fs::create_dir(&destination).unwrap();
-    let occupied = destination.join("copy-1.mp4");
-    fs::write(&occupied, b"unrelated existing file").unwrap();
-    let report = apply_actions(
-        &fixture.result,
-        &fixture.selected(&[1]),
-        FileAction::Move,
-        Some(destination.to_str().unwrap()),
-    )
-    .unwrap();
-    assert_eq!(report.completed.len(), 1);
-    assert_eq!(fs::read(occupied).unwrap(), b"unrelated existing file");
-    let moved: Vec<_> = fs::read_dir(destination)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.file_name().unwrap() != "copy-1.mp4")
-        .collect();
-    assert_eq!(moved.len(), 1);
-    assert_eq!(fs::read(&moved[0]).unwrap(), CONTENT);
-    assert!(!fixture.paths[1].exists());
-}
-
-#[test]
-fn selected_files_with_same_name_both_move_without_overwrite() {
-    let mut fixture = Fixture::new(ScanMode::Md5, 3);
-    for i in 1..3 {
-        let directory = fixture.dir.path().join(format!("source-{i}"));
-        fs::create_dir(&directory).unwrap();
-        let renamed = directory.join("same.mp4");
-        fs::rename(&fixture.paths[i], &renamed).unwrap();
-        fixture.paths[i] = renamed;
-    }
-    fixture.result = snapshot(ScanMode::Md5, &fixture.paths);
-    let destination = fixture.dir.path().join("destination");
-    fs::create_dir(&destination).unwrap();
-    let report = apply_actions(
-        &fixture.result,
-        &fixture.selected(&[1, 2]),
-        FileAction::Move,
-        Some(destination.to_str().unwrap()),
-    )
-    .unwrap();
-    assert_eq!(report.completed.len(), 2);
-    let moved: Vec<_> = fs::read_dir(destination)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
-    assert_eq!(moved.len(), 2);
-    for path in moved {
-        assert_eq!(fs::read(path).unwrap(), CONTENT);
-    }
-    assert!(fixture.paths[0].exists());
-}
-
-#[test]
-fn invalid_move_destination_prevents_changes() {
-    let fixture = Fixture::new(ScanMode::Size, 2);
-    let missing = fixture.dir.path().join("does-not-exist");
-    for destination in [
-        None,
-        Some(missing.to_str().unwrap()),
-        Some(fixture.paths[0].to_str().unwrap()),
-    ] {
-        assert!(apply_actions(
-            &fixture.result,
-            &fixture.selected(&[1]),
-            FileAction::Move,
-            destination
+    fn apply(&self, names: &[&str], action: Action) -> Result<ActionReport, String> {
+        let known = self.result.groups.iter().flat_map(|group| &group.files);
+        let find = |name: &&str| {
+            let end = format!("\\{}", name.replace('/', "\\"));
+            let file = known.clone().find(|file| file.path.ends_with(&end));
+            file.map_or(name.to_string(), |file| file.path.clone())
+        };
+        let paths: Vec<String> = names.iter().map(find).collect();
+        apply_actions(
+            &self.result,
+            &paths,
+            action,
+            &AtomicBool::new(false),
+            |_, _| {},
         )
+    }
+}
+
+/// Give a file the date of another one.
+fn change_date_to(from: &Path, to: &Path) {
+    let date = fs::metadata(from).unwrap().modified().unwrap();
+    // Also works while the file is open for reading.
+    let file = File::options().write(true).open(to).unwrap();
+    file.set_times(FileTimes::new().set_modified(date)).unwrap();
+}
+
+fn change_date(path: &Path) {
+    let file = File::options().write(true).open(path).unwrap();
+    let date = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    file.set_times(FileTimes::new().set_modified(date)).unwrap();
+}
+
+#[test]
+fn deletes_what_was_picked_and_nothing_else() {
+    let library = Library::new(&["a1.mp4", "a2.mp4", "a3.mp4", "b1.mp4", "b2.mp4"]);
+    let report = library
+        .apply(&["a2.mp4", "b1.mp4"], Action::Delete(&delete))
+        .unwrap();
+    assert_eq!((report.completed.len(), report.issues.len()), (2, 0));
+    let left: Vec<_> = ["a1", "a2", "a3", "b1", "b2"]
+        .map(|name| library.exists(&format!("{name}.mp4")))
+        .into();
+    assert_eq!(left, [true, false, true, false, true]);
+}
+
+#[test]
+fn one_of_each_group_stays() {
+    let library = Library::new(&["a1.mp4", "a2.mp4", "c.mp4"]);
+    for names in [
+        &["a1.mp4", "a2.mp4"][..],
+        &["a1.mp4", "a1.mp4"],
+        &["a1.mp4", "c.mp4"],
+        &[],
+    ] {
+        assert!(
+            library.apply(names, Action::Delete(&delete)).is_err(),
+            "{names:?}"
+        );
+    }
+    assert!(library.exists("a1.mp4") && library.exists("a2.mp4") && library.exists("c.mp4"));
+}
+
+#[test]
+fn changed_files_are_left_alone_and_the_rest_is_done() {
+    let library = Library::new(&["a1.mp4", "a2.mp4", "b1.mp4", "b2.mp4", "c1.mp4", "c2.mp4"]);
+    change_date(&library.path("a2.mp4")); // the one to delete
+    fs::remove_file(library.path("b1.mp4")).unwrap(); // the one that stays
+    let picked = ["a2.mp4", "b2.mp4", "c2.mp4"];
+    let report = library.apply(&picked, Action::Delete(&delete)).unwrap();
+    assert_eq!((report.completed.len(), report.issues.len()), (1, 2));
+    assert!(library.exists("a2.mp4") && library.exists("b2.mp4") && !library.exists("c2.mp4"));
+}
+
+#[test]
+fn a_file_that_is_open_or_its_own_copy_stays() {
+    let mut library = Library::new(&["a1.mp4", "a2.mp4", "b1.mp4", "b2.mp4"]);
+    let open = File::open(library.path("a2.mp4")).unwrap();
+    // As if b2 was b1 again, through another share. A hard link behaves the same way.
+    fs::remove_file(library.path("b2.mp4")).unwrap();
+    fs::hard_link(library.path("b1.mp4"), library.path("b2.mp4")).unwrap();
+    for group in &mut library.result.groups {
+        let modified = vidlib_engine::modified_ms(&fs::metadata(&group.files[0].path).unwrap());
+        group
+            .files
+            .iter_mut()
+            .for_each(|file| file.modified_ms = modified);
+    }
+    change_date_to(&library.path("a1.mp4"), &library.path("a2.mp4"));
+    let report = library
+        .apply(&["a2.mp4", "b2.mp4"], Action::Delete(&delete))
+        .unwrap();
+    drop(open);
+    assert_eq!(
+        (report.completed.len(), report.issues.len()),
+        (0, 2),
+        "{report:?}"
+    );
+    assert!(library.exists("a2.mp4") && library.exists("b2.mp4"));
+}
+
+#[test]
+fn what_cannot_be_deleted_is_reported() {
+    let library = Library::new(&["a1.mp4", "a2.mp4"]);
+    let report = library.apply(&["a2.mp4"], Action::Delete(&|_| {})).unwrap();
+    assert_eq!((report.completed.len(), report.issues.len()), (0, 1));
+}
+
+#[test]
+fn moves_without_replacing_anything() {
+    let library = Library::new(&["a0.mp4", "x/a.mp4", "y/a.mp4"]);
+    let date = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+    let before = date(&library.path("x/a.mp4"));
+    let target = library.dir.path().join("target");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("a.mp4"), "something else").unwrap();
+    let report = library
+        .apply(&["x/a.mp4", "y/a.mp4"], Action::MoveTo(&target))
+        .unwrap();
+    assert_eq!((report.completed.len(), report.issues.len()), (2, 0));
+    assert_eq!(
+        fs::read_to_string(target.join("a.mp4")).unwrap(),
+        "something else"
+    );
+    for name in ["a (2).mp4", "a (3).mp4"] {
+        assert_eq!(
+            fs::read_to_string(target.join(name)).unwrap(),
+            "a".repeat(10)
+        );
+    }
+    assert_eq!(date(&target.join("a (2).mp4")), before);
+    assert!(library.exists("a0.mp4") && !library.exists("x/a.mp4"));
+}
+
+#[test]
+fn bad_targets() {
+    let library = Library::new(&["a1.mp4", "a2.mp4"]);
+    let missing = library.path("missing");
+    assert!(library
+        .apply(&["a1.mp4"], Action::MoveTo(&missing))
         .is_err());
-        assert!(fixture.paths[1].exists());
-    }
+    let here = fs::canonicalize(library.path(".")).unwrap();
+    let here = PathBuf::from(here.to_str().unwrap().trim_start_matches(r"\\?\"));
+    let report = library.apply(&["a1.mp4"], Action::MoveTo(&here)).unwrap();
+    assert_eq!((report.completed.len(), report.issues.len()), (0, 1));
+    assert!(library.exists("a1.mp4"));
 }
 
 #[test]
-fn move_to_source_directory_is_rejected() {
-    let fixture = Fixture::new(ScanMode::Size, 2);
-    assert!(apply_actions(
-        &fixture.result,
-        &fixture.selected(&[1]),
-        FileAction::Move,
-        Some(fixture.dir.path().to_str().unwrap())
-    )
-    .is_err());
-    assert!(fixture.paths.iter().all(|p| p.exists()));
-}
-
-#[test]
-fn stale_group_late_in_request_prevents_changes_to_an_earlier_group() {
-    let mut fixture = Fixture::new(ScanMode::Size, 4);
-    let mut second = fixture.result.groups[0].clone();
-    second.id = "second".into();
-    second.files = second.files.split_off(2);
-    fixture.result.groups[0].files.truncate(2);
-    fixture.result.groups.push(second);
-    fs::remove_file(&fixture.paths[2]).unwrap();
-    assert!(apply_actions(
-        &fixture.result,
-        &fixture.selected(&[1, 3]),
-        FileAction::Delete,
-        None
-    )
-    .is_err());
-    assert!(fixture.paths[1].exists());
-    assert!(fixture.paths[3].exists());
-}
-
-#[test]
-fn changed_selected_content_rejects_md5_actions_with_restored_timestamp() {
-    let fixture = Fixture::new(ScanMode::Md5, 2);
-    let original_time = fs::metadata(&fixture.paths[1]).unwrap().modified().unwrap();
-    fs::write(&fixture.paths[1], vec![b'?'; CONTENT.len()]).unwrap();
-    File::options()
-        .write(true)
-        .open(&fixture.paths[1])
-        .unwrap()
-        .set_times(FileTimes::new().set_modified(original_time))
-        .unwrap();
-    assert!(apply_actions(
-        &fixture.result,
-        &fixture.selected(&[1]),
-        FileAction::Delete,
-        None
-    )
-    .is_err());
-    assert!(fixture.paths.iter().all(|p| p.exists()));
-}
-
-#[test]
-fn move_preserves_content_across_many_streaming_chunks() {
-    let mut fixture = Fixture::new(ScanMode::Size, 2);
-    let content: Vec<u8> = (0..1_048_593).map(|n| (n % 251) as u8).collect();
-    for path in &fixture.paths {
-        fs::write(path, &content).unwrap();
-    }
-    fixture.result = snapshot(ScanMode::Size, &fixture.paths);
-    let destination = fixture.dir.path().join("destination");
-    fs::create_dir(&destination).unwrap();
+fn can_be_cancelled() {
+    let names: Vec<String> = (0..130).map(|n| format!("a{n:03}.mp4")).collect();
+    let library = Library::new(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let files = &library.result.groups[0].files[1..];
+    let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
+    let cancel = AtomicBool::new(false);
+    let mut seen = Vec::new();
     let report = apply_actions(
-        &fixture.result,
-        &fixture.selected(&[1]),
-        FileAction::Move,
-        Some(destination.to_str().unwrap()),
-    )
-    .unwrap();
-    assert_eq!(report.completed.len(), 1);
-    assert_eq!(fs::read(destination.join("copy-1.mp4")).unwrap(), content);
-    assert!(!fixture.paths[1].exists());
-}
-
-#[cfg(windows)]
-#[test]
-fn locked_source_failure_keeps_verified_destination_and_reports_its_path() {
-    use std::os::windows::fs::OpenOptionsExt;
-    let fixture = Fixture::new(ScanMode::Md5, 2);
-    let destination = fixture.dir.path().join("destination");
-    fs::create_dir(&destination).unwrap();
-    // This real reader allows reads but denies final deletion on Windows.
-    let lock = File::options()
-        .read(true)
-        .share_mode(1)
-        .open(&fixture.paths[1])
-        .unwrap();
-    let result = apply_actions(
-        &fixture.result,
-        &fixture.selected(&[1]),
-        FileAction::Move,
-        Some(destination.to_str().unwrap()),
+        &library.result,
+        &paths,
+        Action::Delete(&delete),
+        &cancel,
+        |done, total| {
+            seen.push((done, total));
+            cancel.store(done >= 1000, Ordering::Relaxed);
+        },
     );
-    drop(lock);
-    let report = result.unwrap();
-    assert!(report.completed.is_empty());
-    assert_eq!(report.issues.len(), 1);
-    assert!(report.issues[0].message.contains("copy-1.mp4"));
-    assert!(report.issues[0].message.contains("verified copy"));
-    assert_eq!(fs::read(&fixture.paths[1]).unwrap(), CONTENT);
-    assert_eq!(fs::read(destination.join("copy-1.mp4")).unwrap(), CONTENT);
-}
-
-#[cfg(windows)]
-#[test]
-fn directory_junction_cannot_redirect_source_actions() {
-    use std::os::windows::process::CommandExt;
-    let mut fixture = Fixture::new(ScanMode::Size, 2);
-    let aliases = tempfile::tempdir().unwrap();
-    let junction = aliases.path().join("junction");
-    let output = std::process::Command::new("cmd")
-        .args(["/C", "mklink", "/J"])
-        .arg(&junction)
-        .arg(fixture.dir.path())
-        .creation_flags(0x0800_0000)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "junction fixture: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    fixture.paths[1] = junction.join("copy-1.mp4");
-    fixture.result = snapshot(ScanMode::Size, &fixture.paths);
-    let result = apply_actions(
-        &fixture.result,
-        &fixture.selected(&[1]),
-        FileAction::Delete,
-        None,
-    );
-    fs::remove_dir(&junction).unwrap();
-    assert!(result.is_err());
-    assert!(fixture.dir.path().join("copy-1.mp4").exists());
-}
-
-#[cfg(unix)]
-#[test]
-fn symlink_source_is_rejected_without_removing_its_target() {
-    use std::os::unix::fs::symlink;
-    let mut fixture = Fixture::new(ScanMode::Size, 2);
-    let link = fixture.dir.path().join("link.mp4");
-    symlink(&fixture.paths[1], &link).unwrap();
-    fixture.paths[1] = link;
-    fixture.result = snapshot(ScanMode::Size, &fixture.paths);
-    assert!(apply_actions(
-        &fixture.result,
-        &fixture.selected(&[1]),
-        FileAction::Delete,
-        None
-    )
-    .is_err());
-    assert!(fixture.dir.path().join("copy-1.mp4").exists());
+    let report = report.unwrap();
+    assert!(report.cancelled);
+    assert_eq!(report.completed.len(), 100);
+    assert_eq!(seen, [(500, 1290), (1000, 1290)]);
 }

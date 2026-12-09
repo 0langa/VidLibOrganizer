@@ -1,22 +1,30 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "VidLibOrganizer",
-  "version": "0.2.0",
+  "mainBinaryName": "VidLibOrganizer",
   "identifier": "com.vidliborganizer.app",
   "build": { "frontendDist": "../ui" },
   "app": {
     "withGlobalTauri": true,
     "windows": [{
       "title": "VidLibOrganizer",
-      "width": 1360,
+      "width": 1280,
       "height": 900,
-      "minWidth": 800,
-      "minHeight": 600,
-      "backgroundColor": "#101417"
+      "minWidth": 640,
+      "minHeight": 480,
+      "backgroundColor": "#111615",
+      "dragDropEnabled": false
     }],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; frame-src 'none'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; frame-src 'none'"
     }
   },
-  "bundle": { "active": true, "targets": ["nsis"], "icon": ["icons/icon.ico"] }
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico"],
+    "publisher": "0langa",
+    "copyright": "MIT License",
+    "windows": { "nsis": { "installerHooks": "installer.nsh" } }
+  }
 }
